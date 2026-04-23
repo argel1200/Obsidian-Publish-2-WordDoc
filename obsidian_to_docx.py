@@ -1,0 +1,677 @@
+import os
+import sys
+import httpx
+import click
+import re
+import io
+import json
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+from argel1200.utilities import logging_init, open_file
+from typing import List, Optional, Dict, Any
+from urllib.parse import urljoin, urlparse, quote
+from docx import Document
+from docx.shared import Inches, Pt
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from PIL import Image
+import mistune
+from anytree import Node, RenderTree, LevelOrderIter
+
+# Initialize logging
+logging_init()
+import logging
+logger = logging.getLogger(__name__)
+
+class DocxRenderer(mistune.HTMLRenderer):
+    """
+    Mistune renderer that produces a python-docx document.
+    We'll actually use a custom logic to add elements to the document.
+    Since mistune is designed to produce strings, we'll store the results or 
+    manually handle the document additions.
+    """
+    def __init__(self, doc: Document, client: httpx.Client, base_img_url: str):
+        super().__init__()
+        self.doc = doc
+        self.client = client
+        self.base_img_url = base_img_url
+
+    def heading(self, text, level, **attrs):
+        self.doc.add_heading(text, level=level)
+        return ""
+
+    def paragraph(self, text):
+        # We don't want to add the text if it's already added by nested elements
+        # But mistune's render is usually bottom-up.
+        # This is tricky with python-docx.
+        # Instead of using mistune's renderer directly for the whole document,
+        # we'll use a more direct approach or a custom AST-based walker.
+        pass
+
+def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_img_url: str, img_cache: Dict[str, str] = None, heading_shift: int = 0, forbidden_headings: List[str] = None):
+    """Parses markdown and adds it to the docx document."""
+    img_cache = img_cache or {}
+    forbidden_headings = [h.lower() for h in (forbidden_headings or [])]
+    # Pre-process Obsidian wikilinks and images
+    # ![[image.png]] -> ![](image.png)
+    # Handle both ![[image.png]] and ![[image.png|alias]]
+    md_text = re.sub(r'!\[\[(.*?)(?:\|.*?)?\]\]', r'![](\1)', md_text)
+    
+    # Handle standard markdown images with spaces in filenames
+    # ![](Ways of Magic banner.jpg) -> ![](Ways%20of%20Magic%20banner.jpg)
+    def encode_md_image(match):
+        alt = match.group(1)
+        url = match.group(2)
+        # Log for debugging
+        # logger.debug(f"Encoding MD image: alt='{alt}', url='{url}'")
+        if ' ' in url and not url.startswith(('http://', 'https://')):
+            # quote(url) might not be enough if it's already partly encoded or has special chars
+            from urllib.parse import unquote, quote
+            url = quote(unquote(url))
+        return f'![{alt}]({url})'
+    
+    md_text = re.sub(r'!\[(.*?)\]\((.*?)\)', encode_md_image, md_text)
+    
+    # Handle wikilinks inside headers or lists that might confuse mistune
+    # [[link|text]] -> text
+    md_text = re.sub(r'\[\[(?:.*?\|)?(.*?)\]\]', r'\1', md_text)
+
+    # Use mistune's full power but get AST
+    markdown = mistune.create_markdown(
+        renderer=None,
+        plugins=['strikethrough', 'table', 'task_lists']
+    )
+    ast = markdown(md_text)
+    
+    # Debug AST
+    # logger.debug(f"AST for doc: {json.dumps(ast, indent=2)}")
+
+    def walk(nodes, parent_para=None, is_bold=False, is_italic=False, is_strike=False, heading_shift=0):
+        for node in nodes:
+            node_type = node.get('type')
+            # logger.debug(f"Processing node type: {node_type}")
+            
+            if node_type == 'heading':
+                level = node.get('level', 1)
+                
+                # Extract text from heading children to check against forbidden headings
+                def get_text(n):
+                    if n.get('type') == 'text':
+                        return n.get('text', n.get('raw', ''))
+                    return "".join(get_text(c) for c in n.get('children', []))
+                
+                heading_text = get_text(node).strip()
+                if heading_text.lower() in forbidden_headings:
+                    logger.info(f"Skipping forbidden heading: '{heading_text}'")
+                    continue
+
+                # Adjust internal headings to be sub-headings of the page
+                # If page is level 2, its H1 should be level 3, etc.
+                p = doc.add_heading('', level=min(level + heading_shift, 9))
+                walk(node.get('children', []), parent_para=p, is_bold=is_bold, is_italic=is_italic, is_strike=is_strike)
+            
+            elif node_type == 'paragraph':
+                p = doc.add_paragraph()
+                walk(node.get('children', []), parent_para=p, is_bold=is_bold, is_italic=is_italic, is_strike=is_strike)
+            
+            elif node_type == 'text':
+                text = node.get('text', node.get('raw', ''))
+                if parent_para:
+                    run = parent_para.add_run(text)
+                    if is_bold: run.bold = True
+                    if is_italic: run.italic = True
+                    if is_strike: run.font.strike = True
+                else:
+                    if text.strip():
+                        p = doc.add_paragraph()
+                        run = p.add_run(text)
+                        if is_bold: run.bold = True
+                        if is_italic: run.italic = True
+                        if is_strike: run.font.strike = True
+            
+            elif node_type == 'strong':
+                walk(node.get('children', []), parent_para=parent_para, is_bold=True, is_italic=is_italic, is_strike=is_strike)
+            
+            elif node_type == 'emphasis':
+                walk(node.get('children', []), parent_para=parent_para, is_bold=is_bold, is_italic=True, is_strike=is_strike)
+
+            elif node_type == 'strikethrough':
+                walk(node.get('children', []), parent_para=parent_para, is_bold=is_bold, is_italic=is_italic, is_strike=True)
+
+            elif node_type == 'link':
+                # Walk children to handle formatting inside links
+                walk(node.get('children', []), parent_para=parent_para, is_bold=is_bold, is_italic=is_italic, is_strike=is_strike)
+
+            elif node_type == 'image':
+                src = node.get('attrs', {}).get('url') or node.get('link') or ""
+                from urllib.parse import unquote, quote
+                original_src = unquote(src)
+                
+                # Resolve path using cache if not absolute
+                if not src.startswith(('http://', 'https://')):
+                    if original_src in img_cache:
+                        src = f"{base_img_url}/{quote(img_cache[original_src])}"
+                    elif src in img_cache:
+                        src = f"{base_img_url}/{quote(img_cache[src])}"
+                    else:
+                        # Try to find if any cache key ends with this filename
+                        filename = os.path.basename(original_src)
+                        found = False
+                        for cache_filename, cache_path in img_cache.items():
+                            if cache_filename == filename:
+                                src = f"{base_img_url}/{quote(cache_path)}"
+                                found = True
+                                break
+                        if not found:
+                            src = f"{base_img_url}/{quote(original_src)}"
+                
+                try:
+                    logger.info(f"Downloading image: {src} (original: {original_src})")
+                    # Use a generous timeout for images
+                    resp = client.get(src, timeout=30.0)
+                    if resp.status_code == 200:
+                        image_data = io.BytesIO(resp.content)
+                        # Use Pillow to check if it's a valid image and get dimensions
+                        try:
+                            # We MUST keep the original content as we might need it for add_picture
+                            # Some formats might need conversion
+                            with Image.open(image_data) as img:
+                                # doc.add_picture needs the stream/file
+                                image_data.seek(0)
+                                # Try to scale image to fit page width (6 inches is safe)
+                                width_px, height_px = img.size
+                                img_format = img.format
+                                logger.info(f"Image {src} opened: {width_px}x{height_px}, format: {img_format}")
+                                
+                                # Convert WEBP to PNG/JPEG for docx if needed
+                                # python-docx doesn't natively support WEBP well
+                                if img_format == 'WEBP':
+                                    logger.info(f"Converting WEBP image to PNG for compatibility: {src}")
+                                    new_image_data = io.BytesIO()
+                                    img.save(new_image_data, format='PNG')
+                                    new_image_data.seek(0)
+                                    image_data = new_image_data
+                                
+                                doc.add_picture(image_data, width=Inches(6))
+                                logger.info(f"Successfully added image: {src}")
+                        except Exception as img_err:
+                            logger.error(f"Image {src} could not be processed: {img_err}", exc_info=True)
+                            # Add the text of the image as fallback
+                            if parent_para:
+                                parent_para.add_run(f" [Image: {src}] ")
+                            else:
+                                doc.add_paragraph(f"[Image: {src}]")
+                    else:
+                        logger.warning(f"Failed to fetch image {src}: {resp.status_code}")
+                except Exception as e:
+                    logger.error(f"Error downloading image {src}: {e}", exc_info=True)
+
+            elif node_type == 'list':
+                ordered = node.get('attrs', {}).get('ordered', False)
+                style = 'List Number' if ordered else 'List Bullet'
+                for item in node.get('children', []):
+                    if item.get('type') == 'list_item':
+                        # List items contain paragraphs usually
+                        p = doc.add_paragraph(style=style)
+                        walk(item.get('children', []), parent_para=p)
+
+            elif node_type == 'codespan':
+                text = node.get('text', node.get('raw', ''))
+                if parent_para:
+                    run = parent_para.add_run(text)
+                    run.font.name = 'Courier New'
+                else:
+                    p = doc.add_paragraph()
+                    run = p.add_run(text)
+                    run.font.name = 'Courier New'
+
+            elif node_type == 'block_code':
+                text = node.get('text', node.get('raw', ''))
+                p = doc.add_paragraph(text)
+                # Set a monospaced font
+                for run in p.runs:
+                    run.font.name = 'Courier New'
+            
+            elif node_type == 'block_quote':
+                p = doc.add_paragraph(style='Quote') if 'Quote' in [s.name for s in doc.styles] else doc.add_paragraph()
+                # For blockquotes, we might want to indent it manually if the style doesn't exist
+                if not 'Quote' in [s.name for s in doc.styles]:
+                    p.paragraph_format.left_indent = Pt(30)
+                walk(node.get('children', []), parent_para=p)
+
+            elif node_type == 'table':
+                # Table handling can be complex, but let's do a basic one
+                rows = node.get('children', [])
+                if rows:
+                    # Determine max columns
+                    max_cols = 0
+                    for row in rows:
+                        cells = row.get('children', [])
+                        max_cols = max(max_cols, len(cells))
+                    
+                    table = doc.add_table(rows=0, cols=max_cols)
+                    table.style = 'Table Grid'
+                    for row_node in rows:
+                        row_cells = table.add_row().cells
+                        for i, cell_node in enumerate(row_node.get('children', [])):
+                            if i < max_cols:
+                                cell_p = row_cells[i].paragraphs[0]
+                                walk(cell_node.get('children', []), parent_para=cell_p)
+
+            elif node_type in ('softbreak', 'linebreak'):
+                if parent_para:
+                    parent_para.add_run('\n')
+                else:
+                    doc.add_paragraph()
+            
+            elif node_type == 'blank_line':
+                doc.add_paragraph()
+            
+            elif node_type == 'thematic_break':
+                # Add a line or extra space
+                doc.add_paragraph("---")
+            
+            elif node_type in ('html_block', 'block_html'):
+                # Some sites use HTML blocks for content. Try to extract text.
+                text_content = node.get('text', node.get('raw', ''))
+                soup = BeautifulSoup(text_content, 'html.parser')
+                text = soup.get_text()
+                if text.strip():
+                    doc.add_paragraph(text)
+            
+            elif 'children' in node:
+                walk(node['children'], parent_para=parent_para, is_bold=is_bold, is_italic=is_italic, is_strike=is_strike, heading_shift=heading_shift)
+
+    walk(ast, heading_shift=heading_shift)
+
+def get_site_config(url: str) -> Dict[str, Any]:
+    """Extract siteInfo and other data from the landing page."""
+    try:
+        response = httpx.get(url, follow_redirects=True)
+        response.raise_for_status()
+        html = response.text
+        
+        site_info_match = re.search(r'window\.siteInfo=(.*?);', html)
+        if not site_info_match:
+            logger.error("Could not find window.siteInfo in HTML")
+            return {}
+        
+        site_info = json.loads(site_info_match.group(1))
+        return site_info
+    except Exception as e:
+        logger.error(f"Error getting site config: {e}")
+        return {}
+
+def get_pages_from_sitemap(url: str, site_id: str) -> List[str]:
+    """Fetch sitemap and extract all page URLs."""
+    parsed = urlparse(url)
+    sitemap_url = f"{parsed.scheme}://{parsed.netloc}/{site_id}/sitemap.xml"
+    logger.info(f"Fetching sitemap from {sitemap_url}")
+    try:
+        response = httpx.get(sitemap_url)
+        response.raise_for_status()
+        root = ET.fromstring(response.content)
+        namespace = {'ns': 'http://www.sitemaps.org/schemas/sitemap/0.9'}
+        urls = [loc.text for loc in root.findall('.//ns:loc', namespace) if loc.text]
+        return urls
+    except Exception as e:
+        logger.error(f"Failed to fetch sitemap: {e}")
+        return [url]
+
+@click.command()
+@click.argument("url", required=False)
+@click.option("--output", default="obsidian_export.docx", help="Output file name.")
+def main(url: Optional[str], output: str):
+    load_dotenv()
+    target_url = url or os.getenv("OBSIDIAN_URL")
+    
+    if not target_url:
+        logger.error("No URL provided. Either pass it as an argument or set OBSIDIAN_URL in .env")
+        sys.exit(1)
+
+    logger.info(f"Starting scrape for {target_url}")
+    
+    site_info = get_site_config(target_url)
+    if not site_info:
+        logger.error("Failed to extract site configuration.")
+        sys.exit(1)
+    
+    uid = site_info.get("uid")
+    host = site_info.get("host", "publish-01.obsidian.md")
+    slug = site_info.get("slug")
+    
+    base_access_url = f"https://{host}/access/{uid}"
+    
+    # Get all pages from sitemap
+    page_urls = get_pages_from_sitemap(target_url, slug)
+    logger.info(f"Found {len(page_urls)} pages to process.")
+
+    # Deduplicate: Keep exactly one entry per api_path, choosing the DEEPEST hierarchy
+    # (e.g., if we have 'SERIES PRIMER' and 'SETTING BIBLE/SERIES PRIMER', keep the latter)
+    # This ensures each piece of content has exactly one unique path in the tree.
+    pages_by_api_path = {}
+    for page_url in page_urls:
+        parsed_page = urlparse(page_url)
+        path = parsed_page.path
+        if path.startswith(f"/{slug}/"):
+            page_path = path[len(slug)+2:]
+        else:
+            page_path = path.strip("/")
+        
+        from urllib.parse import unquote
+        display_path = unquote(page_path.replace("+", " "))
+        hierarchy = display_path.split('/')
+        
+        # If this api_path is new or this path is deeper, update our mapping
+        if page_path not in pages_by_api_path or len(hierarchy) > len(pages_by_api_path[page_path]['hierarchy']):
+            pages_by_api_path[page_path] = {
+                'url': page_url,
+                'api_path': page_path,
+                'display_path': display_path,
+                'hierarchy': hierarchy
+            }
+    
+    best_pages = list(pages_by_api_path.values())
+    logger.info(f"Deduplicated to {len(best_pages)} unique content pages using deepest-path hierarchy.")
+
+    # Fetch image cache for resolving image paths
+    img_cache = {}
+    try:
+        cache_url = f"https://{host}/cache/{uid}"
+        logger.info(f"Fetching image cache from {cache_url}")
+        resp = httpx.get(cache_url)
+        if resp.status_code == 200:
+            cache_data = resp.json()
+            for path in cache_data.keys():
+                filename = os.path.basename(path)
+                img_cache[filename] = path
+                img_cache[path] = path 
+        else:
+            logger.warning(f"Failed to fetch cache: {resp.status_code}")
+    except Exception as e:
+        logger.warning(f"Error fetching cache: {e}")
+
+    # Pre-fetching all markdown content
+    logger.info("Pre-fetching all markdown content...")
+    page_content_cache = {}
+    api_path_map = pages_by_api_path
+    
+    # Also map simple names to api_paths
+    name_map = {}
+    for p in best_pages:
+        name = p['hierarchy'][-1]
+        if name not in name_map:
+            name_map[name] = p['api_path']
+
+    with httpx.Client(follow_redirects=True) as client:
+        for p in best_pages:
+            api_path = p['api_path']
+            try:
+                resp = client.get(f"{base_access_url}/{api_path}.md")
+                if resp.status_code == 200:
+                    page_content_cache[api_path] = resp.text
+            except Exception as e:
+                logger.warning(f"Could not fetch {api_path}: {e}")
+
+    # Step 1: Establish the static tree structure from URL paths (ONE PASS)
+    # Key Invariant: The tree structure is established strictly before any BFS or content walk.
+    root = Node("root", type="root", id="root")
+    # nodes_map keys by normalized full path to prevent any structural duplicates.
+    nodes_map = {"root": root}
+
+    def get_or_create_node(name, parent_node, node_type="folder", data=None, node_id=None):
+        if node_id in nodes_map:
+            existing_node = nodes_map[node_id]
+            # If we're adding page data to an existing folder node, upgrade it.
+            if data and not existing_node.data:
+                existing_node.data = data
+                existing_node.type = "page"
+            return existing_node
+        
+        # BEFORE creating a new node, check if we should merge with parent
+        # Obsidian Pattern: Category/Category.md means the Category folder IS the page.
+        if parent_node and parent_node.type == "folder" and name.lower() == parent_node.name.lower():
+            if data and not parent_node.data:
+                logger.info(f"Merging index page data {name} into parent folder node {parent_node.name}")
+                parent_node.data = data
+                parent_node.type = "page"
+                # The node_id for this page is actually same as parent if we consider it a single entity
+                # But we must map it so Step 1.2 current = ... works
+                nodes_map[node_id] = parent_node
+                return parent_node
+
+        new_node = Node(name, parent=parent_node, type=node_type, data=data, id=node_id)
+        nodes_map[node_id] = new_node
+        return new_node
+
+    # Step 1.1: Map each api_path to its deepest (most descriptive) path in the sitemap.
+    # This prevents logical duplicates from appearing as separate branches.
+    content_to_best_path = {}
+    for p in best_pages:
+        ap = p['api_path']
+        if ap not in content_to_best_path or len(p['hierarchy']) > len(content_to_best_path[ap]['hierarchy']):
+            content_to_best_path[ap] = p
+
+    # Step 1.2: Build the tree using ONLY the deepest path for each piece of content.
+    # We sort by hierarchy length descending to ensure deep structures are built first.
+    final_paths = sorted(content_to_best_path.values(), key=lambda p: len(p['hierarchy']), reverse=True)
+    
+    # Track which display_paths have been assigned to nodes as their "main" page
+    display_path_to_best_ap = {p['display_path']: p['api_path'] for p in content_to_best_path.values()}
+
+    for p in final_paths:
+        h = p['hierarchy']
+        current = root
+        for i, part in enumerate(h):
+            # Cumulative path as node ID
+            node_id = "/".join(h[:i+1]).lower()
+            is_leaf = (i == len(h) - 1)
+            
+            # Check for intermediate page data
+            intermediate_path_str = "/".join(h[:i+1])
+            
+            node_data = None
+            # If this is a leaf, it definitely gets data
+            if is_leaf:
+                node_data = p
+            else:
+                # If it's an intermediate segment, check if there's a page that maps EXACTLY to this segment
+                # and if this is the "best" path for that page.
+                best_ap_for_this_segment = display_path_to_best_ap.get(intermediate_path_str)
+                if best_ap_for_this_segment:
+                    node_data = pages_by_api_path[best_ap_for_this_segment]
+
+            node_type = "page" if node_data else "folder"
+            current = get_or_create_node(part, current, node_type=node_type, data=node_data, node_id=node_id)
+
+
+    # Step 2: Use BFS to determine reading order rank (Rank only)
+    reading_order = []
+    processed_for_order = set()
+
+    def normalize_ap(ap):
+        return unquote(ap.replace("+", " ")).lower()
+
+    normalized_api_path_map = {normalize_ap(ap): ap for ap in api_path_map.keys()}
+
+    home_api_path_raw = "%40HOME+LANDING+PAGE"
+    home_page_info = api_path_map.get(home_api_path_raw) or api_path_map.get(unquote(home_api_path_raw))
+    
+    if home_page_info:
+        queue = [home_page_info['api_path']]
+        processed_for_order.add(normalize_ap(home_page_info['api_path']))
+        
+        while queue:
+            current_ap = queue.pop(0)
+            reading_order.append(current_ap)
+            
+            content = page_content_cache.get(current_ap)
+            if not content: continue
+            
+            links = re.findall(r'(?:^|\n)[ \t]*[*-]?[ \t]*(?:\d+\.)?[ \t]*(?:#+[ \t]*)?\[\[(.*?)(?:\|.*?)?\]\]', content)
+            all_other_links = re.findall(r'\[\[(.*?)(?:\|.*?)?\]\]', content)
+            
+            combined_links = []
+            seen_in_page = set()
+            for l in links + all_other_links:
+                if l not in seen_in_page:
+                    combined_links.append(l)
+                    seen_in_page.add(l)
+
+            for link in combined_links:
+                link_unquoted = unquote(link.replace("+", " "))
+                link_norm = link_unquoted.lower()
+                linked_ap = None
+                
+                if link in api_path_map: linked_ap = link
+                elif link_norm in normalized_api_path_map: linked_ap = normalized_api_path_map[link_norm]
+                elif link_unquoted in name_map: linked_ap = name_map[link_unquoted]
+                else:
+                    name_only = link_unquoted.split('/')[-1]
+                    if name_only in name_map: linked_ap = name_map[name_only]
+                
+                if linked_ap:
+                    norm_linked = normalize_ap(linked_ap)
+                    if norm_linked not in processed_for_order:
+                        processed_for_order.add(norm_linked)
+                        queue.append(linked_ap)
+
+    for p in best_pages:
+        if normalize_ap(p['api_path']) not in processed_for_order:
+            reading_order.append(p['api_path'])
+
+    order_map = {ap: i for i, ap in enumerate(reading_order)}
+
+    # Step 3: Sort the static tree children by BFS rank
+    def sort_node_children(node):
+        def get_sort_key(child):
+            pages_under = [n for n in child.descendants if n.type == 'page' and n.data]
+            if child.type == 'page' and child.data:
+                pages_under.append(child)
+                
+            if pages_under:
+                return min(order_map.get(n.data['api_path'], 999999) for n in pages_under)
+            return 999999
+
+        node.children = sorted(node.children, key=get_sort_key)
+        for child in node.children:
+            sort_node_children(child)
+
+    sort_node_children(root)
+    for pre, _, node in RenderTree(root):
+        logger.info(f"TREE: {pre}{node.name} (type={node.type}, id={node.id})")
+
+        with open("tree_debug.txt", "w", encoding="utf-8") as f:
+            for pre, _, node in RenderTree(root):
+                f.write(f"{pre}{node.name} (type={node.type}, id={node.id})\n")
+
+    # Process the tree
+    doc = Document()
+    # doc.add_heading("Obsidian Publish Export", 0) # Removing this to avoid level confusion
+
+    with httpx.Client(follow_redirects=True) as client:
+        processed_api_paths = set()
+        processed_node_ids = set() # Track node.id to prevent duplicate headings
+
+        def process_anytree_node(node, depth):
+            if node.type == "root":
+                for child in node.children:
+                    process_anytree_node(child, 1)
+                return
+
+            name = node.name
+            node_id = node.id
+            is_page = node.type == 'page'
+            page_data = node.data if is_page else None
+            api_path = page_data['api_path'] if page_data else None
+            
+            # If this api_path has already been added to the doc, skip the entire node
+            if api_path and api_path in processed_api_paths:
+                logger.info(f"Skipping already processed content node {name} ({api_path})")
+                return
+
+            # Heading level strictly from node path depth
+            heading_level = len(node_id.split('/'))
+            
+            # Add heading
+            # Deduplicate by node.id
+            # Explicit guard: folder nodes only get a heading if no node with the same node.id has been processed
+            if node_id not in processed_node_ids:
+                doc.add_heading(name, level=min(heading_level, 9))
+                processed_node_ids.add(node_id)
+            elif not is_page:
+                # If it's a folder and its ID was already processed (likely as a page node), skip the heading
+                logger.info(f"Skipping redundant folder heading for {name} ({node_id})")
+            
+            if is_page and api_path:
+                logger.info(f"Adding content for {name} ({api_path}) at level {heading_level}")
+                
+                content = page_content_cache.get(api_path)
+                if not content:
+                    try:
+                        resp = client.get(f"{base_access_url}/{api_path}.md")
+                        if resp.status_code == 200:
+                            content = resp.text
+                    except Exception as e:
+                        logger.error(f"Error fetching {name}: {e}")
+                
+                if content:
+                    lines = content.split('\n')
+                    if lines:
+                        # Find the first non-empty line
+                        first_line_info = None
+                        for i, line in enumerate(lines):
+                            if line.strip():
+                                first_line_info = (i, line.strip())
+                                break
+                        
+                        if first_line_info:
+                            first_line_idx, first_line = first_line_info
+                            # Strip header if it's just the page title
+                            match = re.match(r'^#+[ \t]*(?:[*_]*)?(?:\[\[)?(.*?)(?:\]\])?(?:[*_]*)?$', first_line)
+                            if match:
+                                header_text = match.group(1).strip()
+                                header_text = header_text.split('|')[-1]
+                                if header_text.lower() == name.lower():
+                                    lines = lines[first_line_idx + 1:]
+                                    logger.info(f"Stripped redundant title '{header_text}' from start of {name}")
+                        
+                        # Strip navigation lists containing links to children
+                        child_names = {c.name.lower() for c in node.children}
+                        new_lines = []
+                        for line in lines:
+                            # Pattern: - ### [[link]] or - [[link]]
+                            # We want to extract the link text and check if it's in child_names
+                            nav_match = re.match(r'^[ \t]*[-*][ \t]*(?:#+[ \t]*)?\[\[(.*?)(?:\|.*?)?\]\][ \t]*$', line)
+                            if nav_match:
+                                link_text = nav_match.group(1).strip()
+                                # Handle case where link_text might be a path like Folder/Page
+                                link_name = link_text.split('/')[-1].lower()
+                                if link_name in child_names:
+                                    logger.info(f"Stripped navigation link to child '{link_text}' from {name}")
+                                    continue
+                            new_lines.append(line)
+                        content = '\n'.join(new_lines).lstrip('\n')
+                    
+                    add_markdown_to_doc(doc, content, client, base_access_url, img_cache, heading_shift=heading_level, forbidden_headings=[n.name for n in node.path if n.name != 'root'])
+                
+                processed_api_paths.add(api_path)
+                
+                if heading_level == 1:
+                    doc.add_page_break()
+
+            for child in node.children:
+                process_anytree_node(child, depth + 1)
+
+        process_anytree_node(root, 0)
+
+    try:
+        with open_file(output, "wb") as f:
+            doc.save(f)
+        logger.info(f"Successfully saved document to {output}")
+    except Exception as e:
+        logger.error(f"Failed to save document: {e}")
+
+import xml.etree.ElementTree as ET
+
+if __name__ == "__main__":
+    main()
