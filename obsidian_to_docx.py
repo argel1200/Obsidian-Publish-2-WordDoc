@@ -5,11 +5,12 @@ import click
 import re
 import io
 import json
+import xml.etree.ElementTree as ET
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from argel1200.utilities import logging_init, open_file
 from typing import List, Optional, Dict, Any
-from urllib.parse import urljoin, urlparse, quote
+from urllib.parse import urljoin, urlparse, quote, unquote
 from docx import Document
 from docx.shared import Inches, Pt
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -47,12 +48,10 @@ class DocxRenderer(mistune.HTMLRenderer):
         # we'll use a more direct approach or a custom AST-based walker.
         pass
 
-def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_img_url: str, img_cache: Dict[str, str] = None, heading_shift: int = 0, forbidden_headings: List[str] = None):
+def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_img_url: str, img_cache: Dict[str, str] = None, heading_shift: int = 0) -> None:
     """Parses markdown and adds it to the docx document."""
     img_cache = img_cache or {}
-    forbidden_headings = [h.lower() for h in (forbidden_headings or [])]
     # Pre-process Obsidian wikilinks and images
-    # ![[image.png]] -> ![](image.png)
     # Handle both ![[image.png]] and ![[image.png|alias]]
     md_text = re.sub(r'!\[\[(.*?)(?:\|.*?)?\]\]', r'![](\1)', md_text)
     
@@ -65,7 +64,6 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
         # logger.debug(f"Encoding MD image: alt='{alt}', url='{url}'")
         if ' ' in url and not url.startswith(('http://', 'https://')):
             # quote(url) might not be enough if it's already partly encoded or has special chars
-            from urllib.parse import unquote, quote
             url = quote(unquote(url))
         return f'![{alt}]({url})'
     
@@ -92,19 +90,8 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
             
             if node_type == 'heading':
                 level = node.get('level', 1)
-                
-                # Extract text from heading children to check against forbidden headings
-                def get_text(n):
-                    if n.get('type') == 'text':
-                        return n.get('text', n.get('raw', ''))
-                    return "".join(get_text(c) for c in n.get('children', []))
-                
-                heading_text = get_text(node).strip()
-                if heading_text.lower() in forbidden_headings:
-                    logger.info(f"Skipping forbidden heading: '{heading_text}'")
-                    continue
 
-                # Adjust internal headings to be sub-headings of the page
+                # Adjust internal headings to be sub-headings of the page.
                 # If page is level 2, its H1 should be level 3, etc.
                 p = doc.add_heading('', level=min(level + heading_shift, 9))
                 walk(node.get('children', []), parent_para=p, is_bold=is_bold, is_italic=is_italic, is_strike=is_strike)
@@ -143,7 +130,6 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
 
             elif node_type == 'image':
                 src = node.get('attrs', {}).get('url') or node.get('link') or ""
-                from urllib.parse import unquote, quote
                 original_src = unquote(src)
                 
                 # Resolve path using cache if not absolute
@@ -356,8 +342,7 @@ def main(url: Optional[str], output: str):
             page_path = path[len(slug)+2:]
         else:
             page_path = path.strip("/")
-        
-        from urllib.parse import unquote
+
         display_path = unquote(page_path.replace("+", " "))
         hierarchy = display_path.split('/')
         
@@ -560,9 +545,9 @@ def main(url: Optional[str], output: str):
     for pre, _, node in RenderTree(root):
         logger.info(f"TREE: {pre}{node.name} (type={node.type}, id={node.id})")
 
-        with open("tree_debug.txt", "w", encoding="utf-8") as f:
-            for pre, _, node in RenderTree(root):
-                f.write(f"{pre}{node.name} (type={node.type}, id={node.id})\n")
+    with open("tree_debug.txt", "w", encoding="utf-8") as f:
+        for pre, _, node in RenderTree(root):
+            f.write(f"{pre}{node.name} (type={node.type}, id={node.id})\n")
 
     # Process the tree
     doc = Document()
@@ -583,7 +568,7 @@ def main(url: Optional[str], output: str):
             is_page = node.type == 'page'
             page_data = node.data if is_page else None
             api_path = page_data['api_path'] if page_data else None
-            
+
             # If this api_path has already been added to the doc, skip the entire node
             if api_path and api_path in processed_api_paths:
                 logger.info(f"Skipping already processed content node {name} ({api_path})")
@@ -591,7 +576,7 @@ def main(url: Optional[str], output: str):
 
             # Heading level strictly from node path depth
             heading_level = len(node_id.split('/'))
-            
+
             # Add heading
             # Deduplicate by node.id
             # Explicit guard: folder nodes only get a heading if no node with the same node.id has been processed
@@ -601,10 +586,10 @@ def main(url: Optional[str], output: str):
             elif not is_page:
                 # If it's a folder and its ID was already processed (likely as a page node), skip the heading
                 logger.info(f"Skipping redundant folder heading for {name} ({node_id})")
-            
+
             if is_page and api_path:
                 logger.info(f"Adding content for {name} ({api_path}) at level {heading_level}")
-                
+
                 content = page_content_cache.get(api_path)
                 if not content:
                     try:
@@ -613,57 +598,92 @@ def main(url: Optional[str], output: str):
                             content = resp.text
                     except Exception as e:
                         logger.error(f"Error fetching {name}: {e}")
-                
+
                 if content:
                     lines = content.split('\n')
-                    if lines:
-                        # Find the first non-empty line
-                        first_line_info = None
-                        for i, line in enumerate(lines):
-                            if line.strip():
-                                first_line_info = (i, line.strip())
+
+                    # Strip YAML frontmatter if present (new source material often adds this)
+                    if lines and lines[0].strip() == '---':
+                        for j in range(1, len(lines)):
+                            if lines[j].strip() == '---':
+                                lines = lines[j + 1:]
                                 break
-                        
-                        if first_line_info:
-                            first_line_idx, first_line = first_line_info
-                            # Strip header if it's just the page title
-                            match = re.match(r'^#+[ \t]*(?:[*_]*)?(?:\[\[)?(.*?)(?:\]\])?(?:[*_]*)?$', first_line)
-                            if match:
-                                header_text = match.group(1).strip()
-                                header_text = header_text.split('|')[-1]
-                                if header_text.lower() == name.lower():
-                                    lines = lines[first_line_idx + 1:]
-                                    logger.info(f"Stripped redundant title '{header_text}' from start of {name}")
-                        
-                        # Strip navigation lists containing links to children
-                        child_names = {c.name.lower() for c in node.children}
-                        new_lines = []
-                        for line in lines:
-                            # Pattern: - ### [[link]] or - [[link]]
-                            # We want to extract the link text and check if it's in child_names
-                            nav_match = re.match(r'^[ \t]*[-*][ \t]*(?:#+[ \t]*)?\[\[(.*?)(?:\|.*?)?\]\][ \t]*$', line)
-                            if nav_match:
-                                link_text = nav_match.group(1).strip()
-                                # Handle case where link_text might be a path like Folder/Page
-                                link_name = link_text.split('/')[-1].lower()
-                                if link_name in child_names:
-                                    logger.info(f"Stripped navigation link to child '{link_text}' from {name}")
-                                    continue
-                            new_lines.append(line)
-                        content = '\n'.join(new_lines).lstrip('\n')
-                    
-                    add_markdown_to_doc(doc, content, client, base_access_url, img_cache, heading_shift=heading_level, forbidden_headings=[n.name for n in node.path if n.name != 'root'])
-                
+
+                    # Normalize helper: lowercase, strip formatting/punctuation/whitespace
+                    def _norm(s: str) -> str:
+                        s = re.sub(r'[*_`~]', '', s)           # markdown emphasis
+                        s = re.sub(r'\[\[(?:.*?\|)?(.*?)\]\]', r'\1', s)  # wikilinks
+                        s = re.sub(r'[^\w\s]', '', s)          # punctuation/emoji-ish
+                        return s.strip().lower()
+
+                    name_norm = _norm(name)
+
+                    # Strip ANY leading heading that matches the node name (fuzzy).
+                    # Scan the first ~5 non-empty lines so a banner image or callout
+                    # before the title doesn't defeat the stripper.
+                    scanned = 0
+                    for i, line in enumerate(lines):
+                        if not line.strip():
+                            continue
+                        scanned += 1
+                        if scanned > 5:
+                            break
+                        m = re.match(r'^\s*#{1,6}\s+(.*?)\s*$', line)
+                        if not m:
+                            # Allow skipping over images/callouts/lists while hunting for the title
+                            if line.strip().startswith(('>', '-', '*', '|', '!', '[')):
+                                continue
+                            break
+                        if _norm(m.group(1)) == name_norm:
+                            lines = lines[:i] + lines[i + 1:]
+                            logger.info(f"Stripped redundant title '{m.group(1)}' from {name}")
+                            break
+
+                    # Strip navigation lists containing links to children.
+                    # Tolerant of: list markers (- * 1.), heading hashes, bold/italic
+                    # wrapping, aliases, and trailing descriptive text.
+                    child_names = {c.name.lower() for c in node.children}
+                    child_names_norm = {_norm(c.name) for c in node.children}
+                    nav_pattern = re.compile(
+                        r'^[ \t]*(?:[-*]|\d+\.)?[ \t]*(?:#+[ \t]*)?'
+                        r'(?:[*_]+)?\[\[(.*?)(?:\|(.*?))?\]\](?:[*_]+)?'
+                        r'[ \t]*[:\-–—]?.*$'
+                    )
+                    new_lines = []
+                    for line in lines:
+                        nav_match = nav_pattern.match(line)
+                        if nav_match:
+                            link_target = (nav_match.group(1) or '').strip()
+                            link_alias = (nav_match.group(2) or '').strip()
+                            candidates = {
+                                link_target.split('/')[-1].lower(),
+                                link_alias.lower(),
+                                _norm(link_target.split('/')[-1]),
+                                _norm(link_alias),
+                            }
+                            candidates.discard('')
+                            if candidates & (child_names | child_names_norm):
+                                logger.info(f"Stripped navigation link '{link_target}' from {name}")
+                                continue
+                        new_lines.append(line)
+                    content = '\n'.join(new_lines).lstrip('\n')
+
+                    add_markdown_to_doc(doc, content, client, base_access_url, img_cache, heading_shift=heading_level)
+
                 processed_api_paths.add(api_path)
-                
+
+# >>> LEVEL 4 (16 spaces) — inside `if is_page and api_path:` inside process_anytree_node
                 if heading_level == 1:
                     doc.add_page_break()
 
+# >>> LEVEL 3 (12 spaces) — inside process_anytree_node, sibling of `if is_page and api_path:`
             for child in node.children:
                 process_anytree_node(child, depth + 1)
 
+# >>> LEVEL 2 (8 spaces) — inside `with httpx.Client(...) as client:` in main(), OUTSIDE process_anytree_node
         process_anytree_node(root, 0)
 
+# >>> LEVEL 1 (4 spaces) — directly inside main(), OUTSIDE the `with httpx.Client` block
     try:
         with open_file(output, "wb") as f:
             doc.save(f)
@@ -671,7 +691,6 @@ def main(url: Optional[str], output: str):
     except Exception as e:
         logger.error(f"Failed to save document: {e}")
 
-import xml.etree.ElementTree as ET
-
+# >>> LEVEL 0 (0 spaces) — MODULE LEVEL, flush left, NOT inside any function
 if __name__ == "__main__":
     main()
