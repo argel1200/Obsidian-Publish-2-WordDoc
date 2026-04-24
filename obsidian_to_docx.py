@@ -48,13 +48,19 @@ class DocxRenderer(mistune.HTMLRenderer):
         # we'll use a more direct approach or a custom AST-based walker.
         pass
 
-def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_img_url: str, img_cache: Dict[str, str] = None, heading_shift: int = 0) -> None:
-    """Parses markdown and adds it to the docx document."""
+def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_img_url: str, img_cache: Dict[str, str] = None, heading_shift: int = 0, strip_title: Optional[str] = None) -> None:
+    """Parses markdown and adds it to the docx document.
+
+    If ``strip_title`` is given, the first markdown heading in the body whose
+    text (after normalization) matches it will be dropped. This handles the
+    Obsidian convention where the filename is the page title, so an in-body
+    ``# Title`` heading that repeats it is redundant.
+    """
     img_cache = img_cache or {}
     # Pre-process Obsidian wikilinks and images
     # Handle both ![[image.png]] and ![[image.png|alias]]
     md_text = re.sub(r'!\[\[(.*?)(?:\|.*?)?\]\]', r'![](\1)', md_text)
-    
+
     # Handle standard markdown images with spaces in filenames
     # ![](Ways of Magic banner.jpg) -> ![](Ways%20of%20Magic%20banner.jpg)
     def encode_md_image(match):
@@ -66,9 +72,9 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
             # quote(url) might not be enough if it's already partly encoded or has special chars
             url = quote(unquote(url))
         return f'![{alt}]({url})'
-    
+
     md_text = re.sub(r'!\[(.*?)\]\((.*?)\)', encode_md_image, md_text)
-    
+
     # Handle wikilinks inside headers or lists that might confuse mistune
     # [[link|text]] -> text
     md_text = re.sub(r'\[\[(?:.*?\|)?(.*?)\]\]', r'\1', md_text)
@@ -79,27 +85,60 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
         plugins=['strikethrough', 'table', 'task_lists']
     )
     ast = markdown(md_text)
-    
+
     # Debug AST
     # logger.debug(f"AST for doc: {json.dumps(ast, indent=2)}")
+
+    # Normalize for title comparison: lowercase, strip markdown emphasis,
+    # wikilinks, and punctuation.
+    def _norm_title(s: str) -> str:
+        s = re.sub(r'[*_`~]', '', s)
+        s = re.sub(r'\[\[(?:.*?\|)?(.*?)\]\]', r'\1', s)
+        s = re.sub(r'[^\w\s]', '', s)
+        return s.strip().lower()
+
+    target_title_norm = _norm_title(strip_title) if strip_title else None
+    title_stripped = {'done': False}
+
+    def heading_text(node) -> str:
+        """Flatten a heading node's children to plain text for comparison."""
+        parts = []
+        for c in node.get('children', []) or []:
+            if 'children' in c:
+                parts.append(heading_text(c))
+            else:
+                parts.append(c.get('text', c.get('raw', '')))
+        return ''.join(parts)
 
     def walk(nodes, parent_para=None, is_bold=False, is_italic=False, is_strike=False, heading_shift=0):
         for node in nodes:
             node_type = node.get('type')
             # logger.debug(f"Processing node type: {node_type}")
-            
+
             if node_type == 'heading':
+                # Drop the first heading in the body that matches the page
+                # title — Obsidian uses the filename as the title, so an
+                # in-body `# Title` is a redundant duplicate.
+                if target_title_norm and not title_stripped['done']:
+                    if _norm_title(heading_text(node)) == target_title_norm:
+                        logger.info(f"Stripped redundant in-body title heading for '{strip_title}'")
+                        title_stripped['done'] = True
+                        continue
+                    # First heading we saw didn't match — stop looking so we
+                    # never strip a legitimate section heading further down.
+                    title_stripped['done'] = True
+
                 level = node.get('level', 1)
 
                 # Adjust internal headings to be sub-headings of the page.
                 # If page is level 2, its H1 should be level 3, etc.
                 p = doc.add_heading('', level=min(level + heading_shift, 9))
                 walk(node.get('children', []), parent_para=p, is_bold=is_bold, is_italic=is_italic, is_strike=is_strike)
-            
+
             elif node_type == 'paragraph':
                 p = doc.add_paragraph()
                 walk(node.get('children', []), parent_para=p, is_bold=is_bold, is_italic=is_italic, is_strike=is_strike)
-            
+
             elif node_type == 'text':
                 text = node.get('text', node.get('raw', ''))
                 if parent_para:
@@ -114,10 +153,10 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
                         if is_bold: run.bold = True
                         if is_italic: run.italic = True
                         if is_strike: run.font.strike = True
-            
+
             elif node_type == 'strong':
                 walk(node.get('children', []), parent_para=parent_para, is_bold=True, is_italic=is_italic, is_strike=is_strike)
-            
+
             elif node_type == 'emphasis':
                 walk(node.get('children', []), parent_para=parent_para, is_bold=is_bold, is_italic=True, is_strike=is_strike)
 
@@ -131,7 +170,7 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
             elif node_type == 'image':
                 src = node.get('attrs', {}).get('url') or node.get('link') or ""
                 original_src = unquote(src)
-                
+
                 # Resolve path using cache if not absolute
                 if not src.startswith(('http://', 'https://')):
                     if original_src in img_cache:
@@ -149,7 +188,7 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
                                 break
                         if not found:
                             src = f"{base_img_url}/{quote(original_src)}"
-                
+
                 try:
                     logger.info(f"Downloading image: {src} (original: {original_src})")
                     # Use a generous timeout for images
@@ -167,7 +206,7 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
                                 width_px, height_px = img.size
                                 img_format = img.format
                                 logger.info(f"Image {src} opened: {width_px}x{height_px}, format: {img_format}")
-                                
+
                                 # Convert WEBP to PNG/JPEG for docx if needed
                                 # python-docx doesn't natively support WEBP well
                                 if img_format == 'WEBP':
@@ -176,7 +215,7 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
                                     img.save(new_image_data, format='PNG')
                                     new_image_data.seek(0)
                                     image_data = new_image_data
-                                
+
                                 doc.add_picture(image_data, width=Inches(6))
                                 logger.info(f"Successfully added image: {src}")
                         except Exception as img_err:
@@ -216,7 +255,7 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
                 # Set a monospaced font
                 for run in p.runs:
                     run.font.name = 'Courier New'
-            
+
             elif node_type == 'block_quote':
                 p = doc.add_paragraph(style='Quote') if 'Quote' in [s.name for s in doc.styles] else doc.add_paragraph()
                 # For blockquotes, we might want to indent it manually if the style doesn't exist
@@ -233,7 +272,7 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
                     for row in rows:
                         cells = row.get('children', [])
                         max_cols = max(max_cols, len(cells))
-                    
+
                     table = doc.add_table(rows=0, cols=max_cols)
                     table.style = 'Table Grid'
                     for row_node in rows:
@@ -248,14 +287,14 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
                     parent_para.add_run('\n')
                 else:
                     doc.add_paragraph()
-            
+
             elif node_type == 'blank_line':
                 doc.add_paragraph()
-            
+
             elif node_type == 'thematic_break':
                 # Add a line or extra space
                 doc.add_paragraph("---")
-            
+
             elif node_type in ('html_block', 'block_html'):
                 # Some sites use HTML blocks for content. Try to extract text.
                 text_content = node.get('text', node.get('raw', ''))
@@ -263,7 +302,7 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
                 text = soup.get_text()
                 if text.strip():
                     doc.add_paragraph(text)
-            
+
             elif 'children' in node:
                 walk(node['children'], parent_para=parent_para, is_bold=is_bold, is_italic=is_italic, is_strike=is_strike, heading_shift=heading_shift)
 
@@ -639,15 +678,36 @@ def main(url: Optional[str], output: str):
                             logger.info(f"Stripped redundant title '{m.group(1)}' from {name}")
                             break
 
-                    # Strip navigation lists containing links to children.
-                    # Tolerant of: list markers (- * 1.), heading hashes, bold/italic
-                    # wrapping, aliases, and trailing descriptive text.
+                    # Strip "navigation" lines that exist only to point at other
+                    # pages in the vault. Covers two shapes:
+                    #
+                    #   - [[Other Page]]   (list item, possibly numbered, bold/italic)
+                    #   ## [[Other Page]]  (heading whose body is just a wikilink)
+                    #
+                    # A line is considered a nav entry only if its meaningful
+                    # content is a single wikilink whose target resolves to a
+                    # page we know about (child, sibling, landing-page menu,
+                    # etc.), so real prose containing an incidental wikilink is
+                    # left alone.
                     child_names = {c.name.lower() for c in node.children}
                     child_names_norm = {_norm(c.name) for c in node.children}
+
+                    # Build a set of every page name/alias we know about, so
+                    # link-only headings on landing pages get stripped too.
+                    known_page_names = set(child_names) | set(child_names_norm)
+                    for known_ap, known_page in api_path_map.items():
+                        last = known_page['hierarchy'][-1]
+                        known_page_names.add(last.lower())
+                        known_page_names.add(_norm(last))
+
                     nav_pattern = re.compile(
-                        r'^[ \t]*(?:[-*]|\d+\.)?[ \t]*(?:#+[ \t]*)?'
-                        r'(?:[*_]+)?\[\[(.*?)(?:\|(.*?))?\]\](?:[*_]+)?'
-                        r'[ \t]*[:\-–—]?.*$'
+                        r'^[ \t]*'
+                        r'(?:(?:[-*]|\d+\.)[ \t]+)?'       # optional list marker
+                        r'(?:#{1,6}[ \t]+)?'               # optional heading hashes
+                        r'(?:[*_]+)?'                      # optional bold/italic open
+                        r'\[\[(.*?)(?:\|(.*?))?\]\]'       # the wikilink
+                        r'(?:[*_]+)?'                      # optional bold/italic close
+                        r'[ \t]*[:\-–—]?[ \t]*.*$'         # optional trailing descriptor
                     )
                     new_lines = []
                     for line in lines:
@@ -662,13 +722,13 @@ def main(url: Optional[str], output: str):
                                 _norm(link_alias),
                             }
                             candidates.discard('')
-                            if candidates & (child_names | child_names_norm):
+                            if candidates & known_page_names:
                                 logger.info(f"Stripped navigation link '{link_target}' from {name}")
                                 continue
                         new_lines.append(line)
                     content = '\n'.join(new_lines).lstrip('\n')
 
-                    add_markdown_to_doc(doc, content, client, base_access_url, img_cache, heading_shift=heading_level)
+                    add_markdown_to_doc(doc, content, client, base_access_url, img_cache, heading_shift=heading_level, strip_title=name)
 
                 processed_api_paths.add(api_path)
 
