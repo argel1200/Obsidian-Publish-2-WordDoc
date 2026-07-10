@@ -5,14 +5,19 @@ import click
 import re
 import io
 import json
+import datetime
 import xml.etree.ElementTree as ET
 import mistune
+from email.utils import parsedate_to_datetime
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from argel1200.utilities import logging_init, open_file
 from typing import List, Optional, Dict, Any
 from urllib.parse import urljoin, urlparse, quote, unquote
+import docx.image
 from docx import Document
+from docx.image.image import BaseImageHeader
+from docx.image.exceptions import UnrecognizedImageError
 from docx.shared import Inches, Pt
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from PIL import Image
@@ -22,6 +27,46 @@ from anytree import Node, RenderTree, LevelOrderIter
 logging_init()
 import logging
 logger = logging.getLogger(__name__)
+
+
+class WebpImageHeader(BaseImageHeader):
+    """WEBP header parser for python-docx.
+
+    python-docx (through at least 1.2.0) has no WEBP parser, so add_picture()
+    raises UnrecognizedImageError on raw WEBP even though modern Word renders
+    it fine. Registering this class in docx.image.SIGNATURES lets us embed
+    WEBP bytes as-is instead of transcoding to PNG.
+    """
+
+    @classmethod
+    def from_stream(cls, stream):
+        stream.seek(0)
+        header = stream.read(30)
+        fourcc = header[12:16]
+        if fourcc == b"VP8X":  # extended: 24-bit LE canvas size, stored minus one
+            px_width = int.from_bytes(header[24:27], "little") + 1
+            px_height = int.from_bytes(header[27:30], "little") + 1
+        elif fourcc == b"VP8L":  # lossless: 14-bit fields packed after 0x2F signature byte
+            bits = int.from_bytes(header[21:25], "little")
+            px_width = (bits & 0x3FFF) + 1
+            px_height = ((bits >> 14) & 0x3FFF) + 1
+        elif fourcc == b"VP8 ":  # lossy: 14-bit LE fields after the frame start code
+            px_width = int.from_bytes(header[26:28], "little") & 0x3FFF
+            px_height = int.from_bytes(header[28:30], "little") & 0x3FFF
+        else:
+            raise UnrecognizedImageError(f"unknown WEBP variant {fourcc!r}")
+        return cls(px_width, px_height, 72, 72)
+
+    @property
+    def content_type(self):
+        return "image/webp"
+
+    @property
+    def default_ext(self):
+        return "webp"
+
+
+docx.image.SIGNATURES = tuple(docx.image.SIGNATURES) + ((WebpImageHeader, 8, b"WEBP"),)
 
 class DocxRenderer(mistune.HTMLRenderer):
     """
@@ -47,6 +92,40 @@ class DocxRenderer(mistune.HTMLRenderer):
         # Instead of using mistune's renderer directly for the whole document,
         # we'll use a more direct approach or a custom AST-based walker.
         pass
+
+def convert_to_webp(img: Image.Image, original_data: io.BytesIO, src: str) -> io.BytesIO:
+    """Re-encode a non-WEBP Pillow image as WEBP for smaller docx output.
+
+    Lossless sources (PNG/GIF/BMP/TIFF) become lossless WEBP; JPEG becomes
+    lossy WEBP at quality 85 to avoid compounding artifacts at high quality
+    cost. Returns the original stream unchanged if the image exceeds WEBP's
+    16383px side limit, the conversion fails, or the WEBP comes out larger.
+    """
+    if img.width > 16383 or img.height > 16383:
+        logger.info(f"Image {src} exceeds WEBP size limit, keeping {img.format}")
+        return original_data
+    try:
+        frame = img
+        if frame.mode not in ('RGB', 'RGBA'):
+            has_alpha = frame.mode in ('LA', 'PA') or 'transparency' in frame.info
+            frame = frame.convert('RGBA' if has_alpha else 'RGB')
+        lossless = img.format in ('PNG', 'GIF', 'BMP', 'TIFF')
+        converted = io.BytesIO()
+        frame.save(converted, format='WEBP', lossless=lossless, quality=85)
+        original_size = original_data.getbuffer().nbytes
+        if converted.getbuffer().nbytes >= original_size:
+            logger.info(f"WEBP conversion of {src} not smaller ({converted.getbuffer().nbytes} >= {original_size}), keeping {img.format}")
+            original_data.seek(0)
+            return original_data
+        logger.info(f"Converted {img.format} to WEBP ({'lossless' if lossless else 'lossy q85'}): "
+                    f"{original_size} -> {converted.getbuffer().nbytes} bytes for {src}")
+        converted.seek(0)
+        return converted
+    except Exception as e:
+        logger.warning(f"WEBP conversion failed for {src}, keeping {img.format}: {e}")
+        original_data.seek(0)
+        return original_data
+
 
 def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_img_url: str, img_cache: Dict[str, str] = None, heading_shift: int = 0, strip_title: Optional[str] = None) -> None:
     """Parses markdown and adds it to the docx document.
@@ -195,26 +274,17 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
                     resp = client.get(src, timeout=30.0)
                     if resp.status_code == 200:
                         image_data = io.BytesIO(resp.content)
-                        # Use Pillow to check if it's a valid image and get dimensions
+                        # Use Pillow to check it's a valid image and get dimensions
                         try:
-                            # We MUST keep the original content as we might need it for add_picture
-                            # Some formats might need conversion
                             with Image.open(image_data) as img:
-                                # doc.add_picture needs the stream/file
                                 image_data.seek(0)
                                 # Try to scale image to fit page width (6 inches is safe)
                                 width_px, height_px = img.size
                                 img_format = img.format
                                 logger.info(f"Image {src} opened: {width_px}x{height_px}, format: {img_format}")
 
-                                # Convert WEBP to PNG/JPEG for docx if needed
-                                # python-docx doesn't natively support WEBP well
-                                if img_format == 'WEBP':
-                                    logger.info(f"Converting WEBP image to PNG for compatibility: {src}")
-                                    new_image_data = io.BytesIO()
-                                    img.save(new_image_data, format='PNG')
-                                    new_image_data.seek(0)
-                                    image_data = new_image_data
+                                if img_format != 'WEBP':
+                                    image_data = convert_to_webp(img, image_data, src)
 
                                 doc.add_picture(image_data, width=Inches(6))
                                 logger.info(f"Successfully added image: {src}")
@@ -344,8 +414,8 @@ def get_pages_from_sitemap(url: str, site_id: str) -> List[str]:
 
 @click.command()
 @click.argument("url", required=False)
-@click.option("--output", default="obsidian_export.docx", help="Output file name.")
-def main(url: Optional[str], output: str):
+@click.option("--output", default=None, help="Output file name. Defaults to '<site-slug>_<last-updated-timestamp>.docx'.")
+def main(url: Optional[str], output: Optional[str]):
     load_dotenv()
     target_url = url or os.getenv("OBSIDIAN_URL")
     
@@ -426,6 +496,8 @@ def main(url: Optional[str], output: str):
         if name not in name_map:
             name_map[name] = p['api_path']
 
+    latest_modified: Optional[datetime.datetime] = None
+
     with httpx.Client(follow_redirects=True) as client:
         for p in best_pages:
             api_path = p['api_path']
@@ -433,8 +505,18 @@ def main(url: Optional[str], output: str):
                 resp = client.get(f"{base_access_url}/{api_path}.md")
                 if resp.status_code == 200:
                     page_content_cache[api_path] = resp.text
+                    last_mod_header = resp.headers.get("last-modified")
+                    if last_mod_header:
+                        try:
+                            page_modified = parsedate_to_datetime(last_mod_header)
+                            if latest_modified is None or page_modified > latest_modified:
+                                latest_modified = page_modified
+                        except (TypeError, ValueError):
+                            logger.warning(f"Could not parse last-modified header for {api_path}: {last_mod_header}")
             except Exception as e:
                 logger.warning(f"Could not fetch {api_path}: {e}")
+
+    logger.info(f"Latest content update across all pages: {latest_modified}")
 
     # Step 1: Establish the static tree structure from URL paths (ONE PASS)
     # Key Invariant: The tree structure is established strictly before any BFS or content walk.
@@ -744,6 +826,16 @@ def main(url: Optional[str], output: str):
         process_anytree_node(root, 0)
 
 # >>> LEVEL 1 (4 spaces) — directly inside main(), OUTSIDE the `with httpx.Client` block
+    doc.core_properties.title = slug
+    if latest_modified:
+        doc.core_properties.modified = latest_modified
+
+    if not output:
+        # Keep GMT (as sent in the last-modified headers) so the filename is
+        # the same no matter whose machine generated it
+        timestamp = latest_modified or datetime.datetime.now(datetime.timezone.utc)
+        output = f"{slug}_{timestamp.strftime('%Y-%m-%d_%H%MZ')}.docx"
+
     try:
         with open_file(output, "wb") as f:
             doc.save(f)
