@@ -6,6 +6,7 @@ import re
 import io
 import json
 import xml.etree.ElementTree as ET
+import mistune
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from argel1200.utilities import logging_init, open_file
@@ -15,7 +16,6 @@ from docx import Document
 from docx.shared import Inches, Pt
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from PIL import Image
-import mistune
 from anytree import Node, RenderTree, LevelOrderIter
 
 # Initialize logging
