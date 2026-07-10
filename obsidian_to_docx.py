@@ -19,7 +19,6 @@ from docx import Document
 from docx.image.image import BaseImageHeader
 from docx.image.exceptions import UnrecognizedImageError
 from docx.shared import Inches, Pt
-from docx.enum.text import WD_ALIGN_PARAGRAPH
 from PIL import Image
 from anytree import Node, RenderTree, LevelOrderIter
 
