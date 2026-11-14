@@ -92,32 +92,91 @@ class DocxRenderer(mistune.HTMLRenderer):
         # we'll use a more direct approach or a custom AST-based walker.
         pass
 
-def convert_to_webp(img: Image.Image, original_data: io.BytesIO, src: str) -> io.BytesIO:
-    """Re-encode a non-WEBP Pillow image as WEBP for smaller docx output.
+# Image compression levels, selected with --image-compression.
+#   max_width:     downscale wider images to this many pixels (None = never resize).
+#                  Images are placed 6" wide, so 1200px ~ 200 DPI, 800px ~ 133 DPI.
+#                  Regardless of level, images are also shrunk to fit WEBP's
+#                  16383px side limit (still ~2700 DPI at 6").
+#   lossy_all:     encode every image as lossy WEBP, including PNG/GIF/BMP/TIFF
+#                  sources that would otherwise get lossless WEBP.
+#   quality:       WEBP quality for lossy encodes.
+#   recompress_webp: re-encode WEBP sources even when no resize is needed.
+IMAGE_COMPRESSION_LEVELS: Dict[str, Dict[str, Any]] = {
+    "low":        {"max_width": None, "lossy_all": False, "quality": 85, "recompress_webp": False},
+    "medium":     {"max_width": 1200, "lossy_all": False, "quality": 85, "recompress_webp": False},
+    "high":       {"max_width": 1000, "lossy_all": True,  "quality": 82, "recompress_webp": True},
+    "aggressive": {"max_width": 800,  "lossy_all": True,  "quality": 75, "recompress_webp": True},
+}
+DEFAULT_IMAGE_COMPRESSION = "high"
+WEBP_MAX_SIDE = 16383
 
-    Lossless sources (PNG/GIF/BMP/TIFF) become lossless WEBP; JPEG becomes
-    lossy WEBP at quality 85 to avoid compounding artifacts at high quality
-    cost. Returns the original stream unchanged if the image exceeds WEBP's
-    16383px side limit, the conversion fails, or the WEBP comes out larger.
+
+def compress_image(img: Image.Image, original_data: io.BytesIO, src: str,
+                   level: str = DEFAULT_IMAGE_COMPRESSION) -> io.BytesIO:
+    """Downscale and/or re-encode a Pillow image as WEBP for smaller docx output.
+
+    Behaviour depends on ``level`` (see IMAGE_COMPRESSION_LEVELS). Lossless
+    sources (PNG/GIF/BMP/TIFF) become lossless WEBP unless the level is lossy
+    for everything; JPEG and WEBP sources become lossy WEBP. Images are never
+    upscaled; images over WEBP's 16383px side limit are shrunk to fit. Returns
+    the original stream unchanged if there is nothing to do, the conversion
+    fails, or the result comes out no smaller than the original.
     """
-    if img.width > 16383 or img.height > 16383:
-        logger.info(f"Image {src} exceeds WEBP size limit, keeping {img.format}")
+    settings = IMAGE_COMPRESSION_LEVELS[level]
+    max_width = settings["max_width"]
+    scale = min(1.0, WEBP_MAX_SIDE / img.width, WEBP_MAX_SIDE / img.height)
+    if max_width is not None:
+        scale = min(scale, max_width / img.width)
+    needs_resize = scale < 1.0
+    # Shrinking is mandatory (not just preferred) when the source won't fit in WEBP
+    fits_webp = img.width <= WEBP_MAX_SIDE and img.height <= WEBP_MAX_SIDE
+
+    if img.format == 'WEBP' and not needs_resize and not settings["recompress_webp"]:
+        original_data.seek(0)
         return original_data
+
     try:
         frame = img
         if frame.mode not in ('RGB', 'RGBA'):
             has_alpha = frame.mode in ('LA', 'PA') or 'transparency' in frame.info
             frame = frame.convert('RGBA' if has_alpha else 'RGB')
-        lossless = img.format in ('PNG', 'GIF', 'BMP', 'TIFF')
+        full_frame = frame
+        if needs_resize:
+            new_size_px = (min(WEBP_MAX_SIDE, max(1, round(img.width * scale))),
+                           min(WEBP_MAX_SIDE, max(1, round(img.height * scale))))
+            frame = frame.resize(new_size_px, Image.Resampling.LANCZOS)
+            if not fits_webp:
+                logger.info(f"Image {src} exceeds WEBP's {WEBP_MAX_SIDE}px limit, shrinking to fit")
+
+        lossless = img.format in ('PNG', 'GIF', 'BMP', 'TIFF') and not settings["lossy_all"]
+        quality = settings["quality"]
         converted = io.BytesIO()
-        frame.save(converted, format='WEBP', lossless=lossless, quality=85)
+        frame.save(converted, format='WEBP', lossless=lossless, quality=quality)
+        if needs_resize and lossless and fits_webp:
+            # Downscaling anti-aliases hard edges (text, UI lines in screenshots),
+            # adding many new colours that lossless coding handles poorly, so the
+            # smaller image can encode larger. Keep whichever is smaller.
+            full_res = io.BytesIO()
+            full_frame.save(full_res, format='WEBP', lossless=True, quality=quality)
+            if full_res.getbuffer().nbytes < converted.getbuffer().nbytes:
+                logger.info(f"Downscaled lossless WEBP of {src} was larger than full-res, keeping full resolution")
+                converted, frame, needs_resize = full_res, full_frame, False
+        if not lossless and img.format in ('PNG', 'GIF', 'BMP', 'TIFF'):
+            # Forced lossy (lossy_all): flat graphics/simple screenshots can still
+            # be smaller lossless, which is also sharper, so take it when it wins.
+            lossless_try = io.BytesIO()
+            frame.save(lossless_try, format='WEBP', lossless=True, quality=quality)
+            if lossless_try.getbuffer().nbytes < converted.getbuffer().nbytes:
+                converted, lossless = lossless_try, True
         original_size = original_data.getbuffer().nbytes
-        if converted.getbuffer().nbytes >= original_size:
-            logger.info(f"WEBP conversion of {src} not smaller ({converted.getbuffer().nbytes} >= {original_size}), keeping {img.format}")
+        new_size = converted.getbuffer().nbytes
+        if new_size >= original_size:
+            logger.info(f"WEBP conversion of {src} not smaller ({new_size} >= {original_size}), keeping {img.format}")
             original_data.seek(0)
             return original_data
-        logger.info(f"Converted {img.format} to WEBP ({'lossless' if lossless else 'lossy q85'}): "
-                    f"{original_size} -> {converted.getbuffer().nbytes} bytes for {src}")
+        resize_note = f", resized {img.width}x{img.height} -> {frame.width}x{frame.height}" if needs_resize else ""
+        logger.info(f"Converted {img.format} to WEBP ({'lossless' if lossless else f'lossy q{quality}'}{resize_note}): "
+                    f"{original_size} -> {new_size} bytes for {src}")
         converted.seek(0)
         return converted
     except Exception as e:
@@ -126,7 +185,7 @@ def convert_to_webp(img: Image.Image, original_data: io.BytesIO, src: str) -> io
         return original_data
 
 
-def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_img_url: str, img_cache: Dict[str, str] = None, heading_shift: int = 0, strip_title: Optional[str] = None) -> None:
+def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_img_url: str, img_cache: Dict[str, str] = None, heading_shift: int = 0, strip_title: Optional[str] = None, image_compression: str = DEFAULT_IMAGE_COMPRESSION) -> None:
     """Parses markdown and adds it to the docx document.
 
     If ``strip_title`` is given, the first markdown heading in the body whose
@@ -282,8 +341,7 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
                                 img_format = img.format
                                 logger.info(f"Image {src} opened: {width_px}x{height_px}, format: {img_format}")
 
-                                if img_format != 'WEBP':
-                                    image_data = convert_to_webp(img, image_data, src)
+                                image_data = compress_image(img, image_data, src, image_compression)
 
                                 doc.add_picture(image_data, width=Inches(6))
                                 logger.info(f"Successfully added image: {src}")
@@ -377,10 +435,24 @@ def add_markdown_to_doc(doc: Document, md_text: str, client: httpx.Client, base_
 
     walk(ast, heading_shift=heading_shift)
 
+# Obsidian's CDN occasionally fails to resolve or connect for a moment. Without
+# retries a single blip wipes out every page in the run, since one failed
+# lookup gets negative-cached by the OS resolver. HTTPTransport's retries cover
+# connection-level failures (DNS included), not HTTP error statuses.
+CONNECT_RETRIES = 3
+
+
+def make_client(**kwargs) -> httpx.Client:
+    """An httpx client that retries connection-level failures."""
+    kwargs.setdefault("follow_redirects", True)
+    return httpx.Client(transport=httpx.HTTPTransport(retries=CONNECT_RETRIES), **kwargs)
+
+
 def get_site_config(url: str) -> Dict[str, Any]:
     """Extract siteInfo and other data from the landing page."""
     try:
-        response = httpx.get(url, follow_redirects=True)
+        with make_client() as client:
+            response = client.get(url)
         response.raise_for_status()
         html = response.text
         
@@ -401,7 +473,8 @@ def get_pages_from_sitemap(url: str, site_id: str) -> List[str]:
     sitemap_url = f"{parsed.scheme}://{parsed.netloc}/{site_id}/sitemap.xml"
     logger.info(f"Fetching sitemap from {sitemap_url}")
     try:
-        response = httpx.get(sitemap_url)
+        with make_client() as client:
+            response = client.get(sitemap_url)
         response.raise_for_status()
         root = ET.fromstring(response.content)
         namespace = {'ns': 'http://www.sitemaps.org/schemas/sitemap/0.9'}
@@ -411,10 +484,45 @@ def get_pages_from_sitemap(url: str, site_id: str) -> List[str]:
         logger.error(f"Failed to fetch sitemap: {e}")
         return [url]
 
-@click.command()
+def windows_style_args(args: List[str]) -> List[str]:
+    """Rewrite Windows-style '/opt:value' to '/opt=value', which click understands.
+
+    Only touches arguments that start with '/' followed by a letter, so URLs
+    and drive-letter paths (C:\\...) passed as values are left alone.
+    """
+    return [re.sub(r'^(/[A-Za-z][\w-]*):', r'\1=', a, count=1) for a in args]
+
+
+class PrefixChoice(click.Choice):
+    """click.Choice that also accepts any unique, case-insensitive prefix (e.g. 'h' -> 'high')."""
+
+    def __init__(self, choices):
+        super().__init__(choices, case_sensitive=False)
+
+    def convert(self, value, param, ctx):
+        text = str(value).lower()
+        matches = [c for c in self.choices if c.lower().startswith(text)] if text else []
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1 and text not in (c.lower() for c in matches):
+            self.fail(f"'{value}' is ambiguous: could be {', '.join(matches)}.", param, ctx)
+        return super().convert(value, param, ctx)
+
+
+# Windows-style /option spellings are accepted alongside the usual --option ones.
+@click.command(context_settings={"help_option_names": ["-h", "--help", "/?", "/h", "/help"],
+                                 # Option names are case-insensitive (/IC, /Output), as on Windows
+                                 "token_normalize_func": str.lower})
 @click.argument("url", required=False)
-@click.option("--output", default=None, help="Output file name. Defaults to '<site-slug>_<last-updated-timestamp>.docx'.")
-def main(url: Optional[str], output: Optional[str]):
+@click.option("--output", "/output", default=None, help="Output file name. Defaults to '<site-slug>_<last-updated-timestamp>.docx'.")
+@click.option("--image-compression", "--ic", "/image-compression", "/ic", type=PrefixChoice(list(IMAGE_COMPRESSION_LEVELS)),
+              default=DEFAULT_IMAGE_COMPRESSION, show_default=True,
+              help="Levels can be abbreviated to any unique prefix, e.g. --ic=h. "
+                   "low: convert to WEBP at full resolution. "
+                   "medium: also downscale to 1200px wide (~200 DPI at 6\"). "
+                   "high: downscale to 1000px wide and use lossy WEBP (q82) for everything, including PNG screenshots. "
+                   "aggressive: downscale to 800px wide, lossy WEBP q75.")
+def main(url: Optional[str], output: Optional[str], image_compression: str):
     load_dotenv()
     target_url = url or os.getenv("OBSIDIAN_URL")
     
@@ -471,7 +579,8 @@ def main(url: Optional[str], output: Optional[str]):
     try:
         cache_url = f"https://{host}/cache/{uid}"
         logger.info(f"Fetching image cache from {cache_url}")
-        resp = httpx.get(cache_url)
+        with make_client() as client:
+            resp = client.get(cache_url)
         if resp.status_code == 200:
             cache_data = resp.json()
             for path in cache_data.keys():
@@ -497,7 +606,7 @@ def main(url: Optional[str], output: Optional[str]):
 
     latest_modified: Optional[datetime.datetime] = None
 
-    with httpx.Client(follow_redirects=True) as client:
+    with make_client() as client:
         for p in best_pages:
             api_path = p['api_path']
             try:
@@ -514,6 +623,16 @@ def main(url: Optional[str], output: Optional[str]):
                             logger.warning(f"Could not parse last-modified header for {api_path}: {last_mod_header}")
             except Exception as e:
                 logger.warning(f"Could not fetch {api_path}: {e}")
+
+    fetched, expected = len(page_content_cache), len(best_pages)
+    if expected and not fetched:
+        logger.error(
+            f"Fetched 0 of {expected} pages from {base_access_url}. Refusing to write "
+            "a document with no content - check the network/DNS and re-run."
+        )
+        sys.exit(1)
+    if fetched < expected:
+        logger.warning(f"Only pre-fetched {fetched} of {expected} pages; the rest are retried inline.")
 
     logger.info(f"Latest content update across all pages: {latest_modified}")
 
@@ -673,7 +792,7 @@ def main(url: Optional[str], output: Optional[str]):
     doc = Document()
     # doc.add_heading("Obsidian Publish Export", 0) # Removing this to avoid level confusion
 
-    with httpx.Client(follow_redirects=True) as client:
+    with make_client() as client:
         processed_api_paths = set()
         processed_node_ids = set() # Track node.id to prevent duplicate headings
 
@@ -809,7 +928,7 @@ def main(url: Optional[str], output: Optional[str]):
                         new_lines.append(line)
                     content = '\n'.join(new_lines).lstrip('\n')
 
-                    add_markdown_to_doc(doc, content, client, base_access_url, img_cache, heading_shift=heading_level, strip_title=name)
+                    add_markdown_to_doc(doc, content, client, base_access_url, img_cache, heading_shift=heading_level, strip_title=name, image_compression=image_compression)
 
                 processed_api_paths.add(api_path)
 
@@ -844,4 +963,4 @@ def main(url: Optional[str], output: Optional[str]):
 
 # >>> LEVEL 0 (0 spaces) — MODULE LEVEL, flush left, NOT inside any function
 if __name__ == "__main__":
-    main()
+    main(args=windows_style_args(sys.argv[1:]))

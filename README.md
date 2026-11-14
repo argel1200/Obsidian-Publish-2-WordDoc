@@ -20,13 +20,22 @@ OBSIDIAN_URL=https://publish.obsidian.md/<site-slug>/<landing-page>
 ## Usage
 
 ```
-python obsidian_to_docx.py [URL] [--output FILENAME.docx]
+python obsidian_to_docx.py [URL] [--output FILENAME.docx] [--image-compression low|medium|high|aggressive]
 ```
 
 - **URL** (optional) — an Obsidian Publish page URL. Falls back to
   `OBSIDIAN_URL` from `.env` if omitted.
 - **--output** (optional) — output filename. Defaults to
   `<site-slug>_<last-updated>.docx`, e.g. `my-campaign-notes_2026-01-15_0942Z.docx`.
+- **--image-compression** / **--ic** (optional, default `high`) — how hard to
+  squeeze images: `low`, `medium`, `high` or `aggressive`. Any unique prefix
+  works, e.g. `--ic=h` or `--ic a`. See [Image handling](#image-handling).
+- **-h** / **--help** — show usage.
+
+Windows-style options work too: `/output`, `/ic`, `/image-compression`, with
+`=` or `:` before the value (`/ic:h`), and `/?` or `/h` for help. Option names
+are case-insensitive (`/IC:Agg`). Note that Git Bash rewrites arguments
+starting with `/` into paths, so use the `--` forms there.
 
 ### Output naming
 
@@ -67,20 +76,29 @@ To make the export read like a book rather than a website, the converter:
 
 ### Image handling
 
-All images end up as WEBP in the document (unless conversion wouldn't help):
+All images end up as WEBP in the document (unless conversion wouldn't help).
+Every image is displayed 6 inches wide; `--image-compression` controls how
+much resolution and quality is actually stored:
 
-- **WEBP sources are embedded as-is.** python-docx has no WEBP parser and
-  would reject them, so the script registers a custom `WebpImageHeader`
-  (handles `VP8 `/`VP8L`/`VP8X` variants) in `docx.image.SIGNATURES`. Modern
-  Word renders WEBP natively.
-- **PNG/GIF/BMP/TIFF are converted to lossless WEBP** — smaller, no quality
-  loss.
-- **JPEG is converted to lossy WEBP (quality 85).**
-- The original bytes are kept when the WEBP would be larger, the image exceeds
-  WEBP's 16383px side limit, or conversion fails.
+| Level | Max width stored | PNG/GIF/BMP/TIFF | JPEG / WEBP |
+|---|---|---|---|
+| `low` | full resolution | lossless WEBP | JPEG → lossy WEBP q85; WEBP as-is |
+| `medium` | 1200px (~200 DPI) | lossless WEBP | lossy WEBP q85 if resized, else as `low` |
+| `high` (default) | 1000px (~167 DPI) | lossy WEBP q82 | lossy WEBP q82 |
+| `aggressive` | 800px (~133 DPI) | lossy WEBP q75 | lossy WEBP q75 |
 
-Images are downscaled to a 6-inch display width in the document (the source
-resolution is preserved in the file).
+- Images are never upscaled.
+- Images over WEBP's 16383px side limit are shrunk to fit at every level
+  (still ~2700 DPI at 6", so no visible loss).
+- For lossless sources, whichever is smaller wins: downscaled vs full
+  resolution (downscaling sharp screenshots can *increase* lossless size), and
+  under `high`/`aggressive`, lossy vs lossless (flat graphics are often
+  smaller lossless).
+- The original bytes are kept when the WEBP would be larger or conversion
+  fails.
+- python-docx has no WEBP parser and would reject WEBP, so the script
+  registers a custom `WebpImageHeader` (handles `VP8 `/`VP8L`/`VP8X` variants)
+  in `docx.image.SIGNATURES`. Modern Word renders WEBP natively.
 
 ## Notes / limitations
 
