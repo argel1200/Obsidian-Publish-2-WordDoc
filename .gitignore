@@ -25,3 +25,4 @@ wheels/
 
 # JetBrains IDE settings (per-user, recreated automatically)
 .idea/
+/.claude/

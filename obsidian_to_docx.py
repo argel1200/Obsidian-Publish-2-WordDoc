@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 import mistune
 from email.utils import parsedate_to_datetime
 from bs4 import BeautifulSoup
-from dotenv import load_dotenv
+from dotenv import load_dotenv, find_dotenv
 from argel1200.utilities import logging_init, open_file
 from typing import List, Optional, Dict, Any
 from urllib.parse import urljoin, urlparse, quote, unquote
@@ -523,7 +523,9 @@ class PrefixChoice(click.Choice):
                    "high: downscale to 1000px wide and use lossy WEBP (q82) for everything, including PNG screenshots. "
                    "aggressive: downscale to 800px wide, lossy WEBP q75.")
 def main(url: Optional[str], output: Optional[str], image_compression: str):
-    load_dotenv()
+    # Search for .env from the current directory upward. The default searches
+    # from this file's location, which is site-packages once pip-installed.
+    load_dotenv(find_dotenv(usecwd=True))
     target_url = url or os.getenv("OBSIDIAN_URL")
     
     if not target_url:
@@ -961,6 +963,11 @@ def main(url: Optional[str], output: Optional[str], image_compression: str):
     except Exception as e:
         logger.error(f"Failed to save document: {e}")
 
+def cli():
+    """Console-script entry point (see pyproject.toml); also used when run directly."""
+    main(args=windows_style_args(sys.argv[1:]))
+
+
 # >>> LEVEL 0 (0 spaces) — MODULE LEVEL, flush left, NOT inside any function
 if __name__ == "__main__":
-    main(args=windows_style_args(sys.argv[1:]))
+    cli()

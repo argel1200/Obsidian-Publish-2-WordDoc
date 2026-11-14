@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "obsidian-publish-2-worddoc"
+version = "0.1.0"
+description = "Convert an Obsidian Publish site into a single Word (.docx) document."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE.txt"]
+authors = [{ name = "argel1200" }]
+requires-python = ">=3.13"
+dependencies = [
+    "anytree>=2.13.0",
+    "argel1200>=1.3.3",
+    "beautifulsoup4>=4.15.0",
+    "click>=8.4.1",
+    "httpx>=0.28.1",
+    "mistune>=3.3.1",
+    "pillow>=12.2.0",
+    "python-docx>=1.2.0",
+    "python-dotenv>=1.2.2",
+]
+
+[project.urls]
+Homepage = "https://github.com/argel1200/Obsidian-Publish-2-WordDoc"
+
+[project.scripts]
+obsidian-to-docx = "obsidian_to_docx:cli"
+
+[tool.setuptools]
+py-modules = ["obsidian_to_docx"]

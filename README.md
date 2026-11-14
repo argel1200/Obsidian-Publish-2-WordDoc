@@ -4,14 +4,26 @@ Scrapes an [Obsidian Publish](https://obsidian.md/publish) site and exports the
 entire vault as a single Word document (`.docx`), preserving the site's
 structure as nested headings, with images embedded.
 
-## Requirements
+## Install
 
-- Python 3.13+
-- `pip install -r requirements.txt`
+Requires Python 3.13+. Install straight from GitHub as a command-line tool
+(each tool gets its own isolated environment):
+
+```
+pipx install git+https://github.com/argel1200/Obsidian-Publish-2-WordDoc
+```
+
+or `uv tool install git+https://github.com/argel1200/Obsidian-Publish-2-WordDoc`.
+This adds an `obsidian-to-docx` command. Upgrade later with
+`pipx upgrade obsidian-publish-2-worddoc` (or `uv tool upgrade`).
+
+To run from a clone instead: `pip install -r requirements.txt`, then
+`python obsidian_to_docx.py ...`.
 
 ## Configuration
 
-Set the site to scrape in a `.env` file in the project root:
+Set the site to scrape in a `.env` file in the folder you run the command from
+(or any folder above it):
 
 ```
 OBSIDIAN_URL=https://publish.obsidian.md/<site-slug>/<landing-page>
@@ -20,8 +32,10 @@ OBSIDIAN_URL=https://publish.obsidian.md/<site-slug>/<landing-page>
 ## Usage
 
 ```
-python obsidian_to_docx.py [URL] [--output FILENAME.docx] [--image-compression low|medium|high|aggressive]
+obsidian-to-docx [URL] [--output FILENAME.docx] [--image-compression low|medium|high|aggressive]
 ```
+
+(or `python obsidian_to_docx.py ...` from a clone)
 
 - **URL** (optional) — an Obsidian Publish page URL. Falls back to
   `OBSIDIAN_URL` from `.env` if omitted.
