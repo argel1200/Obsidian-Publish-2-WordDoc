@@ -5,6 +5,8 @@ import click
 import re
 import io
 import json
+import time
+import hashlib
 import datetime
 import xml.etree.ElementTree as ET
 import mistune
@@ -448,6 +450,110 @@ def make_client(**kwargs) -> httpx.Client:
     return httpx.Client(transport=httpx.HTTPTransport(retries=CONNECT_RETRIES), **kwargs)
 
 
+PAGE_FETCH_ATTEMPTS = 4  # waits 1s, 2s, 4s between attempts
+RUN_LOG_TEMP = "obsidian_to_docx_run.log"  # renamed to <output>.log when the run finishes
+# How recently the site may have been published before the export is flagged:
+# within ERROR minutes -> logged as ERROR, within WARNING minutes -> WARNING
+RECENT_PUBLISH_ERROR_MINUTES = 10
+RECENT_PUBLISH_WARNING_MINUTES = 60
+
+
+def fetch_page(client: httpx.Client, url: str, label: str) -> Optional[httpx.Response]:
+    """GET a page's markdown, retrying on errors and non-200 responses.
+
+    The site can briefly return errors (e.g. while it's being republished), so
+    a single failure must not silently drop a page. Returns the 200 response,
+    or None after logging a warning if every attempt failed.
+    """
+    last_problem = None
+    for attempt in range(1, PAGE_FETCH_ATTEMPTS + 1):
+        try:
+            resp = client.get(url)
+            if resp.status_code == 200:
+                if attempt > 1:
+                    logger.info(f"Fetched {label} on attempt {attempt}")
+                return resp
+            last_problem = f"HTTP {resp.status_code}"
+        except Exception as e:
+            last_problem = f"{type(e).__name__}: {e}"
+        if attempt < PAGE_FETCH_ATTEMPTS:
+            delay = 2 ** (attempt - 1)
+            logger.warning(f"Fetching {label} failed ({last_problem}); retrying in {delay}s "
+                           f"(attempt {attempt}/{PAGE_FETCH_ATTEMPTS})")
+            time.sleep(delay)
+    logger.warning(f"Giving up on {label} after {PAGE_FETCH_ATTEMPTS} attempts ({last_problem})")
+    return None
+
+
+def fetch_site_index(client: httpx.Client, host: str, uid: str) -> Optional[httpx.Response]:
+    """Fetch the site's file index (/cache/<uid>), bypassing the CDN cache.
+
+    The CDN can serve a copy of the index that is hours old, which would hide
+    recent publishes (and newly added images). A unique query string forces a
+    fresh copy. The response's Last-Modified is the site's last publish time.
+    """
+    url = f"https://{host}/cache/{uid}?_={time.time_ns()}"
+    return fetch_page(client, url, "site index")
+
+
+def http_date(resp: Optional[httpx.Response]) -> Optional[datetime.datetime]:
+    """The response's Last-Modified header as a datetime, or None."""
+    value = resp.headers.get("last-modified") if resp is not None else None
+    try:
+        return parsedate_to_datetime(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def check_publish_activity(client: httpx.Client, host: str, uid: str, target_url: str, slug: str,
+                           start_published: Optional[datetime.datetime], start_index_hash: Optional[str],
+                           start_pages: List[str]) -> None:
+    """Log whether the site was published during, or shortly before, this export.
+
+    There's no "publish in progress" flag, so compare the site index and
+    sitemap from the start of the run with fresh copies now. A change means the
+    export may mix old and new content. Logged at the end so it's easy to spot.
+    """
+    resp = fetch_site_index(client, host, uid)
+    end_pages = get_pages_from_sitemap(target_url, slug, fallback=False)
+    if resp is None or end_pages is None or start_published is None:
+        logger.warning("PUBLISH CHECK: could not verify whether the site changed during the export.")
+        return
+
+    end_published = http_date(resp)
+    index_changed = (end_published != start_published
+                     or hashlib.sha1(resp.content).hexdigest() != start_index_hash)
+    added = sorted(set(end_pages) - set(start_pages))
+    removed = sorted(set(start_pages) - set(end_pages))
+
+    fmt = "%Y-%m-%d %H:%M:%S %Z"
+    if index_changed or added or removed:
+        logger.critical(
+            f"PUBLISH CHECK: the site was published DURING this export (last publish "
+            f"{start_published:{fmt}} at the start, {end_published:{fmt}} at the end). "
+            f"This document may mix old and new content. Re-run once the site has stopped changing.")
+        for u in added:
+            logger.critical(f"  page added during export: {unquote(urlparse(u).path)}")
+        for u in removed:
+            logger.critical(f"  page removed during export: {unquote(urlparse(u).path)}")
+        return
+
+    age = datetime.datetime.now(datetime.timezone.utc) - end_published
+    minutes = int(age.total_seconds() // 60)
+    ago = "less than a minute" if minutes < 1 else f"{minutes} minute{'s' if minutes != 1 else ''}"
+    if age < datetime.timedelta(minutes=RECENT_PUBLISH_ERROR_MINUTES):
+        level = logging.ERROR
+    elif age < datetime.timedelta(minutes=RECENT_PUBLISH_WARNING_MINUTES):
+        level = logging.WARNING
+    else:
+        logger.info(f"PUBLISH CHECK: no changes during the export (last publish {end_published:{fmt}}).")
+        return
+    logger.log(level,
+        f"PUBLISH CHECK: the site was last published {ago} before this export finished "
+        f"({end_published:{fmt}}). Nothing changed during the run, but updates may still be in progress; "
+        f"re-run later to be sure the export is complete.")
+
+
 def get_site_config(url: str) -> Dict[str, Any]:
     """Extract siteInfo and other data from the landing page."""
     try:
@@ -467,8 +573,12 @@ def get_site_config(url: str) -> Dict[str, Any]:
         logger.error(f"Error getting site config: {e}")
         return {}
 
-def get_pages_from_sitemap(url: str, site_id: str) -> List[str]:
-    """Fetch sitemap and extract all page URLs."""
+def get_pages_from_sitemap(url: str, site_id: str, fallback: bool = True) -> Optional[List[str]]:
+    """Fetch sitemap and extract all page URLs.
+
+    On failure, returns [url] (just the starting page) when ``fallback`` is
+    true, otherwise None.
+    """
     parsed = urlparse(url)
     sitemap_url = f"{parsed.scheme}://{parsed.netloc}/{site_id}/sitemap.xml"
     logger.info(f"Fetching sitemap from {sitemap_url}")
@@ -482,7 +592,7 @@ def get_pages_from_sitemap(url: str, site_id: str) -> List[str]:
         return urls
     except Exception as e:
         logger.error(f"Failed to fetch sitemap: {e}")
-        return [url]
+        return [url] if fallback else None
 
 def windows_style_args(args: List[str]) -> List[str]:
     """Rewrite Windows-style '/opt:value' to '/opt=value', which click understands.
@@ -523,9 +633,19 @@ class PrefixChoice(click.Choice):
                    "high: downscale to 1000px wide and use lossy WEBP (q82) for everything, including PNG screenshots. "
                    "aggressive: downscale to 800px wide, lossy WEBP q75.")
 def main(url: Optional[str], output: Optional[str], image_compression: str):
+    run_started = time.monotonic()
+
     # Search for .env from the current directory upward. The default searches
     # from this file's location, which is site-packages once pip-installed.
     load_dotenv(find_dotenv(usecwd=True))
+
+    # Capture this run's full log in a file. It's written to a temporary name
+    # (the output name isn't known until the end) and moved next to the .docx
+    # when done; if the run dies early, the temporary log stays for diagnosis.
+    log_handler = logging.FileHandler(RUN_LOG_TEMP, mode="w", encoding="utf-8")
+    log_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+    logging.getLogger().addHandler(log_handler)
+
     target_url = url or os.getenv("OBSIDIAN_URL")
     
     if not target_url:
@@ -576,23 +696,26 @@ def main(url: Optional[str], output: Optional[str], image_compression: str):
     best_pages = list(pages_by_api_path.values())
     logger.info(f"Deduplicated to {len(best_pages)} unique content pages using deepest-path hierarchy.")
 
-    # Fetch image cache for resolving image paths
+    # Fetch the site index: used to resolve image paths, and as the "before"
+    # snapshot for the end-of-run publish check
     img_cache = {}
-    try:
-        cache_url = f"https://{host}/cache/{uid}"
-        logger.info(f"Fetching image cache from {cache_url}")
-        with make_client() as client:
-            resp = client.get(cache_url)
-        if resp.status_code == 200:
+    start_published = None
+    start_index_hash = None
+    logger.info(f"Fetching site index from https://{host}/cache/{uid}")
+    with make_client() as client:
+        resp = fetch_site_index(client, host, uid)
+    if resp is not None:
+        start_published = http_date(resp)
+        start_index_hash = hashlib.sha1(resp.content).hexdigest()
+        logger.info(f"Site last published: {start_published}")
+        try:
             cache_data = resp.json()
             for path in cache_data.keys():
                 filename = os.path.basename(path)
                 img_cache[filename] = path
-                img_cache[path] = path 
-        else:
-            logger.warning(f"Failed to fetch cache: {resp.status_code}")
-    except Exception as e:
-        logger.warning(f"Error fetching cache: {e}")
+                img_cache[path] = path
+        except ValueError as e:
+            logger.warning(f"Site index was not valid JSON: {e}")
 
     # Pre-fetching all markdown content
     logger.info("Pre-fetching all markdown content...")
@@ -611,20 +734,17 @@ def main(url: Optional[str], output: Optional[str], image_compression: str):
     with make_client() as client:
         for p in best_pages:
             api_path = p['api_path']
-            try:
-                resp = client.get(f"{base_access_url}/{api_path}.md")
-                if resp.status_code == 200:
-                    page_content_cache[api_path] = resp.text
-                    last_mod_header = resp.headers.get("last-modified")
-                    if last_mod_header:
-                        try:
-                            page_modified = parsedate_to_datetime(last_mod_header)
-                            if latest_modified is None or page_modified > latest_modified:
-                                latest_modified = page_modified
-                        except (TypeError, ValueError):
-                            logger.warning(f"Could not parse last-modified header for {api_path}: {last_mod_header}")
-            except Exception as e:
-                logger.warning(f"Could not fetch {api_path}: {e}")
+            resp = fetch_page(client, f"{base_access_url}/{api_path}.md", p['display_path'])
+            if resp is not None:
+                page_content_cache[api_path] = resp.text
+                last_mod_header = resp.headers.get("last-modified")
+                if last_mod_header:
+                    try:
+                        page_modified = parsedate_to_datetime(last_mod_header)
+                        if latest_modified is None or page_modified > latest_modified:
+                            latest_modified = page_modified
+                    except (TypeError, ValueError):
+                        logger.warning(f"Could not parse last-modified header for {api_path}: {last_mod_header}")
 
     fetched, expected = len(page_content_cache), len(best_pages)
     if expected and not fetched:
@@ -797,6 +917,7 @@ def main(url: Optional[str], output: Optional[str], image_compression: str):
     with make_client() as client:
         processed_api_paths = set()
         processed_node_ids = set() # Track node.id to prevent duplicate headings
+        missing_pages: List[str] = []
 
         def process_anytree_node(node, depth):
             if node.type == "root":
@@ -832,13 +953,17 @@ def main(url: Optional[str], output: Optional[str], image_compression: str):
                 logger.info(f"Adding content for {name} ({api_path}) at level {heading_level}")
 
                 content = page_content_cache.get(api_path)
-                if not content:
-                    try:
-                        resp = client.get(f"{base_access_url}/{api_path}.md")
-                        if resp.status_code == 200:
-                            content = resp.text
-                    except Exception as e:
-                        logger.error(f"Error fetching {name}: {e}")
+                if content is None:
+                    resp = fetch_page(client, f"{base_access_url}/{api_path}.md", page_data['display_path'])
+                    if resp is not None:
+                        content = resp.text
+
+                if content is None:
+                    # Make the gap visible in the document instead of leaving an empty section
+                    logger.error(f"MISSING CONTENT: {page_data['display_path']} could not be downloaded")
+                    missing_pages.append(page_data['display_path'])
+                    doc.add_paragraph("[Content missing: this page could not be downloaded when the document "
+                                      "was generated. Re-run the export to include it.]")
 
                 if content:
                     lines = content.split('\n')
@@ -945,6 +1070,18 @@ def main(url: Optional[str], output: Optional[str], image_compression: str):
 # >>> LEVEL 2 (8 spaces) — inside `with httpx.Client(...) as client:` in main(), OUTSIDE process_anytree_node
         process_anytree_node(root, 0)
 
+        # Sanity check: every page the sitemap listed should have made it into the doc
+        written = len(processed_api_paths) - len(missing_pages)
+        not_in_tree = [p['display_path'] for p in best_pages if p['api_path'] not in processed_api_paths]
+        if missing_pages or not_in_tree:
+            logger.warning(f"INCOMPLETE EXPORT: {written} of {len(best_pages)} pages have content.")
+            for path in missing_pages:
+                logger.warning(f"  could not download: {path}")
+            for path in not_in_tree:
+                logger.warning(f"  never placed in the document: {path}")
+        else:
+            logger.info(f"All {len(best_pages)} pages exported with content.")
+
 # >>> LEVEL 1 (4 spaces) — directly inside main(), OUTSIDE the `with httpx.Client` block
     doc.core_properties.title = slug
     if latest_modified:
@@ -962,6 +1099,24 @@ def main(url: Optional[str], output: Optional[str], image_compression: str):
         logger.info(f"Successfully saved document to {output}")
     except Exception as e:
         logger.error(f"Failed to save document: {e}")
+
+    # Did the site change while we were exporting? (Logged last so it stands out.)
+    with make_client() as client:
+        check_publish_activity(client, host, uid, target_url, slug,
+                               start_published, start_index_hash, page_urls)
+
+    elapsed = int(time.monotonic() - run_started)
+    logger.info(f"Run time: {elapsed // 60}m {elapsed % 60:02d}s")
+
+    # Move the run log next to the document, with a matching name
+    final_log = os.path.splitext(output)[0] + ".log"
+    logger.info(f"Log saved to {final_log}")
+    logging.getLogger().removeHandler(log_handler)
+    log_handler.close()
+    try:
+        os.replace(RUN_LOG_TEMP, final_log)
+    except OSError as e:
+        logger.warning(f"Could not move log from {RUN_LOG_TEMP} to {final_log}: {e}")
 
 def cli():
     """Console-script entry point (see pyproject.toml); also used when run directly."""

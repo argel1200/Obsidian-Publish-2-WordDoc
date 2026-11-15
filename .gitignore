@@ -26,3 +26,6 @@ wheels/
 # JetBrains IDE settings (per-user, recreated automatically)
 .idea/
 /.claude/
+
+# Run logs written next to each exported .docx
+*.log

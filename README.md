@@ -59,6 +59,29 @@ used deliberately so the filename is identical no matter whose machine
 generated it. The same timestamp is stored in the document's `modified` core
 property (visible in Word under File → Info).
 
+### Run log and completeness checks
+
+Each run writes a log next to the document with the same name
+(`<name>.log`). The last lines report whether the export is complete and
+trustworthy:
+
+- **Missing pages:** page downloads are retried up to 4 times. A page that
+  still fails gets a visible *"[Content missing…]"* note in the document, and
+  the log ends with an `INCOMPLETE EXPORT` list.
+- **Publish check:** Obsidian Publish has no "publish in progress" flag, so
+  the script compares the site's last-publish time and page list from the
+  start of the run with fresh copies at the end:
+
+  | Log level | Meaning |
+  |---|---|
+  | `CRITICAL` | The site was published *during* the export — the document may mix old and new content. Re-run once the site stops changing. |
+  | `ERROR` | Published within 10 minutes before the export finished — updates may still be in progress. |
+  | `WARNING` | Published within the last hour. |
+  | `INFO` | No recent publishing. |
+
+  The script never re-runs on its own (a site being updated piecemeal could
+  keep it looping); re-run yourself when the site is quiet.
+
 ## How it works
 
 1. **Site discovery** — fetches the landing page and extracts
