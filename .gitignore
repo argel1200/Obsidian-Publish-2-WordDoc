@@ -29,3 +29,7 @@ wheels/
 
 # Run logs written next to each exported .docx
 *.log
+
+# Exported Word documents and debug output
+*.docx
+tree_debug.txt
